@@ -531,6 +531,9 @@ int libp2p_identify_encode_local(struct libp2p_host *host, libp2p_stream_t *s, i
 		case 3:
 			key_type = PEER_ID_KEY_ECDSA;
 			break;
+		case PEER_ID_KEY_PKCS8:
+			key_type = PEER_ID_KEY_PKCS8;
+			break;
 		default:
 			key_valid = 0;
 			break;

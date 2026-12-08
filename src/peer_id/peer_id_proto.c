@@ -33,7 +33,18 @@ static bool peer_id_varint_is_minimal(uint64_t value, size_t decoded_size)
 	return encoded_size == decoded_size;
 }
 
-static peer_id_error_t peer_id_parse_key_pb_common(const uint8_t *buf, size_t len, peer_id_proto_view_t *out_view)
+/* PKIX only ever holds a public key and PKCS8 only ever a private key. */
+static bool peer_id_key_type_is_known(uint64_t key_type, bool is_private)
+{
+	if (key_type <= (uint64_t)PEER_ID_KEY_ECDSA)
+	{
+		return true;
+	}
+	return key_type == (uint64_t)(is_private ? PEER_ID_KEY_PKCS8 : PEER_ID_KEY_PKIX);
+}
+
+static peer_id_error_t peer_id_parse_key_pb_common(const uint8_t *buf, size_t len, bool is_private,
+						   peer_id_proto_view_t *out_view)
 {
 	peer_id_error_t status;
 	unsigned_varint_err_t uv_status;
@@ -79,7 +90,7 @@ static peer_id_error_t peer_id_parse_key_pb_common(const uint8_t *buf, size_t le
 		uv_status = unsigned_varint_decode(buf + offset, len - offset, &key_type_u64, &key_type_size);
 		if ((uv_status != UNSIGNED_VARINT_OK) ||
 		    (peer_id_varint_is_minimal(key_type_u64, key_type_size) == false) ||
-		    (key_type_u64 > (uint64_t)PEER_ID_KEY_ECDSA))
+		    (peer_id_key_type_is_known(key_type_u64, is_private) == false))
 		{
 			status = PEER_ID_ERR_INVALID_PROTOBUF;
 		}
@@ -139,12 +150,12 @@ static peer_id_error_t peer_id_parse_key_pb_common(const uint8_t *buf, size_t le
 
 peer_id_error_t peer_id_internal_parse_public_key_pb(const uint8_t *buf, size_t len, peer_id_proto_view_t *out_view)
 {
-	return peer_id_parse_key_pb_common(buf, len, out_view);
+	return peer_id_parse_key_pb_common(buf, len, false, out_view);
 }
 
 peer_id_error_t peer_id_internal_parse_private_key_pb(const uint8_t *buf, size_t len, peer_id_proto_view_t *out_view)
 {
-	return peer_id_parse_key_pb_common(buf, len, out_view);
+	return peer_id_parse_key_pb_common(buf, len, true, out_view);
 }
 
 peer_id_error_t peer_id_internal_build_public_key_pb(peer_id_key_type_t type, const uint8_t *raw_key_data,
@@ -182,7 +193,7 @@ peer_id_error_t peer_id_internal_build_public_key_pb(peer_id_key_type_t type, co
 	{
 		return PEER_ID_ERR_INVALID_INPUT;
 	}
-	if ((type < PEER_ID_KEY_RSA) || (type > PEER_ID_KEY_ECDSA))
+	if (peer_id_key_type_is_known((uint64_t)type, false) == false)
 	{
 		return PEER_ID_ERR_UNSUPPORTED_KEY;
 	}
@@ -261,7 +272,7 @@ peer_id_error_t peer_id_internal_build_public_key_pb(peer_id_key_type_t type, co
 peer_id_error_t peer_id_build_public_key_protobuf(uint64_t key_type, const uint8_t *raw_key_data, size_t raw_key_len,
 						  uint8_t **out_buf, size_t *out_size)
 {
-	if (key_type > (uint64_t)PEER_ID_KEY_ECDSA)
+	if (peer_id_key_type_is_known(key_type, false) == false)
 	{
 		return PEER_ID_ERR_INVALID_INPUT;
 	}

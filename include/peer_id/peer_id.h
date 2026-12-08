@@ -30,7 +30,12 @@ typedef enum peer_id_key_type
 	PEER_ID_KEY_RSA = 0,
 	PEER_ID_KEY_ED25519 = 1,
 	PEER_ID_KEY_SECP256K1 = 2,
-	PEER_ID_KEY_ECDSA = 3
+	PEER_ID_KEY_ECDSA = 3,
+	/* Generic containers (libp2p/specs#711, not final): a DER
+	   SubjectPublicKeyInfo and a DER OneAsymmetricKey. Only ML-DSA keys are
+	   accepted in them, see peer_id/peer_id_mldsa.h. */
+	PEER_ID_KEY_PKIX = 0x40,
+	PEER_ID_KEY_PKCS8 = 0x41
 } peer_id_key_type_t;
 
 typedef enum peer_id_text_format
