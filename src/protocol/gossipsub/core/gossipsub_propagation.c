@@ -19,6 +19,7 @@
 #include "multiformats/unsigned_varint/unsigned_varint.h"
 #include "../../../external/noise-c/src/crypto/ed25519/ed25519.h"
 #include "peer_id/peer_id.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "../../../host/host_internal.h"
 
 #include "gossipsub_host_events.h"
@@ -366,16 +367,16 @@ static libp2p_err_t gossipsub_px_verify_signed_record(const peer_id_t *expected_
 	    payload_len == 0 || !signature || signature_len == 0)
 		return LIBP2P_ERR_NULL_PTR;
 
-	if (signature_len != 64)
-		return LIBP2P_ERR_UNSUPPORTED;
-
 	uint64_t key_type = 0;
 	const uint8_t *raw_key = NULL;
 	size_t raw_key_len = 0;
 	if (parse_public_key_proto(public_key_pb, public_key_pb_len, &key_type, &raw_key, &raw_key_len) != 0)
 		return LIBP2P_ERR_UNSUPPORTED;
 
-	if (key_type != PEER_ID_KEY_ED25519 || raw_key_len != 32)
+	/* Ed25519, or an ML-DSA key carried as a SubjectPublicKeyInfo (PKIX). */
+	int is_ed25519 = (key_type == PEER_ID_KEY_ED25519 && raw_key_len == 32 && signature_len == 64);
+	int is_mldsa = (key_type == PEER_ID_KEY_PKIX && peer_id_mldsa_spki_check(raw_key, raw_key_len, NULL) == PEER_ID_OK);
+	if (!is_ed25519 && !is_mldsa)
 		return LIBP2P_ERR_UNSUPPORTED;
 
 	if (expected_peer)
@@ -397,14 +398,21 @@ static libp2p_err_t gossipsub_px_verify_signed_record(const peer_id_t *expected_
 	if (build_rc != LIBP2P_ERR_OK)
 		return build_rc;
 
-	ed25519_public_key ed_pub;
-	memcpy(ed_pub, raw_key, raw_key_len);
-	ed25519_signature ed_sig;
-	memcpy(ed_sig, signature, signature_len);
-
-	int verify_rc = ed25519_sign_open(unsigned_buf, unsigned_len, ed_pub, ed_sig);
+	int verified = 0;
+	if (is_mldsa)
+	{
+		verified = peer_id_mldsa_verify(raw_key, raw_key_len, unsigned_buf, unsigned_len, signature, signature_len);
+	}
+	else
+	{
+		ed25519_public_key ed_pub;
+		memcpy(ed_pub, raw_key, raw_key_len);
+		ed25519_signature ed_sig;
+		memcpy(ed_sig, signature, signature_len);
+		verified = (ed25519_sign_open(unsigned_buf, unsigned_len, ed_pub, ed_sig) == 0);
+	}
 	free(unsigned_buf);
-	if (verify_rc != 0)
+	if (!verified)
 		return LIBP2P_ERR_UNSUPPORTED;
 
 	return LIBP2P_ERR_OK;

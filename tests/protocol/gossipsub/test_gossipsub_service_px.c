@@ -1,5 +1,87 @@
 #include "test_gossipsub_service_common.h"
 
+/* A PRUNE that carries a peer record signed with an ML-DSA-65 identity: the
+ * record has to verify and its address has to reach the peerstore. */
+static int px_ingest_mldsa_record(libp2p_gossipsub_t *gs, libp2p_host_t *host, const libp2p_gossipsub_config_t *cfg)
+{
+	const char *topic_name = "px/ingest_mldsa";
+	const char *px_addr_str = "/ip4/203.0.113.9/tcp/4100";
+	int ok = 0;
+	peer_id_t *sender_peer = NULL;
+	peer_id_t *px_peer = NULL;
+	multiaddr_t *px_addr = NULL;
+	uint8_t *spki = NULL, *pub_pb = NULL, *record_buf = NULL, *prune_frame = NULL;
+	size_t spki_len = 0, pub_pb_len = 0, record_len = 0, prune_len = 0;
+	uint8_t seed[PEER_ID_MLDSA_SEED_LEN];
+	uint8_t pkcs8[PEER_ID_MLDSA_PKCS8_LEN];
+	for (size_t i = 0; i < sizeof(seed); ++i)
+		seed[i] = (uint8_t)i;
+
+	libp2p_gossipsub_topic_config_t topic_cfg = {
+		.struct_size = sizeof(topic_cfg),
+		.descriptor = {.struct_size = sizeof(topic_cfg.descriptor), .topic = topic_name},
+		.score_params = NULL};
+	if (libp2p_gossipsub_subscribe(gs, &topic_cfg) != LIBP2P_ERR_OK)
+		return 0;
+	int sender_ok =
+		setup_gossip_peer(gs, topic_name, "12D3KooWQah6XuKrg7vitgGdzDMn9jVQuk9AGK2Gkz9g9miHKXDN", &sender_peer);
+	if (!sender_ok)
+		goto cleanup;
+	libp2p_gossipsub__peer_set_score(gs, sender_peer, cfg->accept_px_threshold + 1.0);
+	(void)libp2p_gossipsub__peer_clear_sendq(gs, sender_peer);
+
+	if (peer_id_mldsa_pkcs8_from_seed(PEER_ID_MLDSA_65, seed, pkcs8) != PEER_ID_OK ||
+	    peer_id_mldsa_spki_from_pkcs8(pkcs8, sizeof(pkcs8), &spki, &spki_len) != PEER_ID_OK ||
+	    peer_id_build_public_key_protobuf(PEER_ID_KEY_PKIX, spki, spki_len, &pub_pb, &pub_pb_len) != PEER_ID_OK ||
+	    peer_id_new_from_public_key_pb(pub_pb, pub_pb_len, &px_peer) != PEER_ID_OK)
+		goto cleanup;
+
+	int addr_err = 0;
+	px_addr = multiaddr_new_from_str(px_addr_str, &addr_err);
+	if (!px_addr || addr_err != MULTIADDR_SUCCESS)
+		goto cleanup;
+	const multiaddr_t *addr_list[] = {px_addr};
+	if (encode_signed_peer_record(px_peer, addr_list, 1, pkcs8, sizeof(pkcs8), &record_buf, &record_len) !=
+		    LIBP2P_ERR_OK ||
+	    encode_prune_px_rpc(topic_name, px_peer, record_buf, record_len, &prune_frame, &prune_len) !=
+		    LIBP2P_ERR_OK ||
+	    libp2p_gossipsub__inject_frame(gs, sender_peer, prune_frame, prune_len) != LIBP2P_ERR_OK)
+		goto cleanup;
+
+	const multiaddr_t **stored = NULL;
+	size_t stored_len = 0;
+	if (host && host->peerstore && libp2p_peerstore_get_addrs(host->peerstore, px_peer, &stored, &stored_len) == 0)
+	{
+		for (size_t i = 0; i < stored_len && !ok; ++i)
+		{
+			int str_err = 0;
+			char *addr_str = multiaddr_to_str(stored[i], &str_err);
+			ok = (addr_str && str_err == MULTIADDR_SUCCESS && strcmp(addr_str, px_addr_str) == 0);
+			free(addr_str);
+		}
+		if (stored)
+			libp2p_peerstore_free_addrs(stored, stored_len);
+	}
+
+cleanup:
+	free(prune_frame);
+	free(record_buf);
+	free(pub_pb);
+	free(spki);
+	if (px_addr)
+		multiaddr_free(px_addr);
+	if (px_peer)
+		peer_id_free(px_peer);
+	if (sender_peer)
+	{
+		if (sender_ok)
+			(void)libp2p_gossipsub__peer_set_connected(gs, sender_peer, 0);
+		peer_id_free(sender_peer);
+	}
+	libp2p_gossipsub_unsubscribe(gs, topic_name);
+	return ok;
+}
+
 int gossipsub_service_run_px_and_opportunistic_tests(gossipsub_service_test_env_t *env)
 {
 	if (!env || !env->gs)
@@ -454,6 +536,13 @@ int gossipsub_service_run_px_and_opportunistic_tests(gossipsub_service_test_env_
 		}
 		if (subscribe_ok)
 			libp2p_gossipsub_unsubscribe(gs, topic_name);
+	}
+
+	{
+		int mldsa_ok = px_ingest_mldsa_record(gs, host, &cfg);
+		print_result("gossipsub_px_ingest_mldsa_record", mldsa_ok);
+		if (!mldsa_ok)
+			failures++;
 	}
 
 	{

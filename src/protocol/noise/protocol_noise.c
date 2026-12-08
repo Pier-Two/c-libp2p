@@ -1,5 +1,6 @@
 #include "protocol/noise/protocol_noise.h"
 #include "peer_id/peer_id.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "peer_id/peer_id_proto.h"
 #include "protocol/noise/protocol_noise_conn.h"
 #include "protocol/noise/protocol_noise_extensions.h"
@@ -85,6 +86,11 @@ static int build_handshake_payload(struct libp2p_noise_ctx *ctx, uint8_t **out, 
 	else if (ctx->identity_type == PEER_ID_KEY_ECDSA)
 	{
 		key_type = PEER_ID_KEY_ECDSA;
+	}
+	else if (ctx->identity_type == PEER_ID_KEY_PKCS8)
+	{
+		/* an ML-DSA identity; its public key goes out under PKIX */
+		key_type = PEER_ID_KEY_PKCS8;
 	}
 	else
 	{
@@ -202,6 +208,16 @@ static int build_handshake_payload(struct libp2p_noise_ctx *ctx, uint8_t **out, 
 		}
 		sig_len = temp_sig_len;
 		ecc_free(&ecdsa);
+	}
+	else if (ctx->identity_type == PEER_ID_KEY_PKCS8)
+	{
+		/* ML-DSA signs the message itself, not a hash of it */
+		if (peer_id_mldsa_sign(ctx->identity_key, ctx->identity_key_len, to_sign, sizeof(to_sign), &signature,
+				       &sig_len) != PEER_ID_OK)
+		{
+			free(pubkey_pb);
+			return -1;
+		}
 	}
 	else
 	{
@@ -424,6 +440,15 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 		ecc_free(&ecdsa);
 		if (rc != CRYPT_OK || stat == 0)
 			return -1;
+	}
+	else if (key_type == PEER_ID_KEY_PKIX)
+	{
+		/* accepts only the one encoding of an ML-DSA key, and only a
+		   signature of that parameter set's exact length */
+		if (!peer_id_mldsa_verify(key_data, key_data_len, to_sign, sizeof(to_sign), sig, (size_t)fld_len))
+		{
+			return -1;
+		}
 	}
 	else
 	{

@@ -6,6 +6,7 @@
 
 #include "multiformats/multihash/multihash.h"
 #include "multiformats/unsigned_varint/unsigned_varint.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "peer_id_internal.h"
 
 #define PEER_ID_IDENTITY_MAX_PUBLIC_KEY_PB ((size_t)42U)
@@ -206,6 +207,14 @@ peer_id_error_t peer_id_new_from_public_key_pb(const uint8_t *pb, size_t pb_len,
 	if (status != PEER_ID_OK)
 	{
 		return status;
+	}
+
+	/* The container says nothing about its content: only the one encoding
+	   of an ML-DSA key may become a peer ID. */
+	if ((view.key_type == PEER_ID_KEY_PKIX) &&
+	    (peer_id_mldsa_spki_check(view.key_data, view.key_data_len, NULL) != PEER_ID_OK))
+	{
+		return PEER_ID_ERR_INVALID_PROTOBUF;
 	}
 
 	if (pb_len <= PEER_ID_IDENTITY_MAX_PUBLIC_KEY_PB)

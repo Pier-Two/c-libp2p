@@ -646,6 +646,7 @@ target_link_libraries(libp2p_unified
         peer_id_secp256k1
         peer_id_rsa
         peer_id_ecdsa
+        peer_id_mldsa
 )
 
 # LP over IO test
@@ -1207,6 +1208,33 @@ target_link_libraries(peer_id_rsa PRIVATE
 )
 
 # ---------------------------------------------
+# peer_id/peer_id_mldsa
+# ---------------------------------------------
+# mldsa-native for ML-DSA-44/65/87, built as one translation unit with the
+# portable C backend (see src/peer_id/mldsa/libp2p_mldsa_config.h).
+add_library(mldsa_native STATIC src/peer_id/mldsa/mldsa_native_all.c)
+set_target_properties(mldsa_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mldsa_native PRIVATE
+    ${PROJECT_SOURCE_DIR}/external/mldsa-native/mldsa
+    ${PROJECT_SOURCE_DIR}/src/peer_id/mldsa
+)
+
+add_module(
+    peer_id_mldsa
+    src/peer_id/peer_id_mldsa.c
+    ""
+    ""
+    src/peer_id
+)
+target_include_directories(peer_id_mldsa PRIVATE
+    ${PROJECT_SOURCE_DIR}/external/mldsa-native/mldsa
+    ${PROJECT_SOURCE_DIR}/src/peer_id/mldsa
+)
+target_link_libraries(peer_id_mldsa PRIVATE
+    mldsa_native peer_id_proto
+)
+
+# ---------------------------------------------
 # peer_id
 # ---------------------------------------------
 add_module(
@@ -1228,6 +1256,7 @@ target_link_libraries(peer_id
       peer_id_ed25519
       peer_id_ecdsa
       peer_id_rsa
+      peer_id_mldsa
       peer_id_proto
       unsigned_varint
       multibase
@@ -1240,6 +1269,15 @@ target_link_libraries(peer_id
 
 # The peer_id test can take longer on some systems due to big-number ops in RSA
 set_tests_properties(Testpeer_id PROPERTIES TIMEOUT 60)
+
+# ML-DSA identity keys, through both the key module and the peer ID API.
+add_executable(test_peer_id_mldsa tests/peer_id/test_peer_id_mldsa.c)
+target_link_libraries(test_peer_id_mldsa PRIVATE peer_id peer_id_mldsa)
+set_target_properties(test_peer_id_mldsa PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+)
+add_test(NAME Testpeer_id_mldsa COMMAND test_peer_id_mldsa)
+set_tests_properties(Testpeer_id_mldsa PROPERTIES TIMEOUT 60)
 
 # ---------------------------------------------
 # protocol/protocol_tcp
@@ -1358,6 +1396,7 @@ target_link_libraries(protocol_noise PUBLIC
     peer_id
     peer_id_ecdsa
     peer_id_rsa
+    peer_id_mldsa
     secp256k1
     unsigned_varint
 )
@@ -1490,6 +1529,7 @@ target_link_libraries(protocol_quic
         wjcryptlib
         eddsa
         secp256k1
+        peer_id_mldsa
     PUBLIC
         peer_id
         peer_id_proto
@@ -1524,7 +1564,7 @@ add_test(NAME Testquic_listener_lifecycle COMMAND test_quic_listener_lifecycle)
 set_tests_properties(Testquic_listener_lifecycle PROPERTIES TIMEOUT 20)
 
 add_executable(test_quic_tls_certificate tests/protocol/quic/test_quic_tls_certificate.c)
-target_link_libraries(test_quic_tls_certificate PRIVATE protocol_quic)
+target_link_libraries(test_quic_tls_certificate PRIVATE protocol_quic peer_id_mldsa)
 set_target_properties(test_quic_tls_certificate PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 add_test(NAME Testquic_tls_certificate COMMAND test_quic_tls_certificate)

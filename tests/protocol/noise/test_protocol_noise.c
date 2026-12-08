@@ -1,5 +1,6 @@
 #include "libp2p/crypto/ltc_compat.h"
 #include "peer_id/peer_id.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "peer_id/peer_id_proto.h"
 #include "protocol/multiselect/protocol_multiselect.h"
 #include "protocol/noise/protocol_noise.h"
@@ -704,6 +705,136 @@ static void test_secp256k1_identity_handshake_success(void)
 	libp2p_security_free(sec_srv);
 	free_hs_args(&cli_args);
 	free_hs_args(&srv_args);
+}
+
+static void test_mldsa_identity_handshake_success(void)
+{
+	uint8_t key_cli[32];
+	uint8_t key_srv[32];
+	uint8_t seed_cli[PEER_ID_MLDSA_SEED_LEN];
+	uint8_t seed_srv[PEER_ID_MLDSA_SEED_LEN];
+	uint8_t id_cli[PEER_ID_MLDSA_PKCS8_LEN];
+	uint8_t id_srv[PEER_ID_MLDSA_PKCS8_LEN];
+	uint8_t *pub_cli = NULL, *pub_srv = NULL;
+	size_t pub_cli_len = 0, pub_srv_len = 0;
+	peer_id_t *pid_cli = NULL, *pid_srv = NULL;
+
+	memset(seed_cli, 0x11, sizeof(seed_cli));
+	memset(seed_srv, 0x22, sizeof(seed_srv));
+	int keys_ok = peer_id_mldsa_pkcs8_from_seed(PEER_ID_MLDSA_65, seed_cli, id_cli) == PEER_ID_OK &&
+		      peer_id_mldsa_pkcs8_from_seed(PEER_ID_MLDSA_65, seed_srv, id_srv) == PEER_ID_OK &&
+		      peer_id_public_key_pb_from_private_raw(PEER_ID_KEY_PKCS8, id_cli, sizeof(id_cli), &pub_cli,
+							     &pub_cli_len) == PEER_ID_OK &&
+		      peer_id_public_key_pb_from_private_raw(PEER_ID_KEY_PKCS8, id_srv, sizeof(id_srv), &pub_srv,
+							     &pub_srv_len) == PEER_ID_OK &&
+		      peer_id_new_from_public_key_pb(pub_cli, pub_cli_len, &pid_cli) == PEER_ID_OK &&
+		      peer_id_new_from_public_key_pb(pub_srv, pub_srv_len, &pid_srv) == PEER_ID_OK;
+	TEST_OK("identity keys created (ml-dsa-65)", keys_ok, "keys_ok=%d", keys_ok);
+	free(pub_cli);
+	free(pub_srv);
+	if (!keys_ok)
+	{
+		peer_id_free(pid_cli);
+		peer_id_free(pid_srv);
+		return;
+	}
+
+	noise_randstate_generate_simple(key_cli, sizeof(key_cli));
+	noise_randstate_generate_simple(key_srv, sizeof(key_srv));
+
+	libp2p_noise_config_t cfg_cli = {.static_private_key = key_cli,
+					 .static_private_key_len = sizeof(key_cli),
+					 .identity_private_key = id_cli,
+					 .identity_private_key_len = sizeof(id_cli),
+					 .identity_key_type = PEER_ID_KEY_PKCS8,
+					 .max_plaintext = 0};
+
+	libp2p_noise_config_t cfg_srv = {.static_private_key = key_srv,
+					 .static_private_key_len = sizeof(key_srv),
+					 .identity_private_key = id_srv,
+					 .identity_private_key_len = sizeof(id_srv),
+					 .identity_key_type = PEER_ID_KEY_PKCS8,
+					 .max_plaintext = 0};
+
+	libp2p_security_t *sec_cli = libp2p_noise_security_new(&cfg_cli);
+	libp2p_security_t *sec_srv = libp2p_noise_security_new(&cfg_srv);
+	TEST_OK("security objects allocated (ml-dsa-65)", sec_cli && sec_srv, "cli=%p srv=%p", (void *)sec_cli,
+		(void *)sec_srv);
+	if (!sec_cli || !sec_srv)
+	{
+		peer_id_free(pid_cli);
+		peer_id_free(pid_srv);
+		return;
+	}
+
+	int port = 8000 + (rand() % 1000);
+	char addr_str[64];
+	snprintf(addr_str, sizeof(addr_str), "/ip4/127.0.0.1/tcp/%d", port);
+	int err;
+	multiaddr_t *addr = multiaddr_new_from_str(addr_str, &err);
+	TEST_OK("multiaddr parse (ml-dsa-65)", addr && err == 0, "err=%d", err);
+
+	libp2p_transport_t *tcp = libp2p_tcp_transport_new(NULL);
+	libp2p_listener_t *lst = NULL;
+	int rc = libp2p_transport_listen(tcp, addr, &lst);
+	TEST_OK("listener create (ml-dsa-65)", rc == 0 && lst, "rc=%d", rc);
+
+	libp2p_conn_t *cli = NULL;
+	rc = libp2p_transport_dial(tcp, addr, &cli);
+	TEST_OK("dial (ml-dsa-65)", rc == 0 && cli, "rc=%d", rc);
+
+	libp2p_conn_t *srv = NULL;
+	rc = accept_with_timeout(lst, &srv, 20, 100);
+	TEST_OK("accept (ml-dsa-65)", rc == 0 && srv, "rc=%d", rc);
+
+	tcp_conn_ctx_t *cctx = cli->ctx;
+	tcp_conn_ctx_t *sctx = srv->ctx;
+	int flags = fcntl(cctx->fd, F_GETFL, 0);
+	fcntl(cctx->fd, F_SETFL, flags & ~O_NONBLOCK);
+	flags = fcntl(sctx->fd, F_GETFL, 0);
+	fcntl(sctx->fd, F_SETFL, flags & ~O_NONBLOCK);
+
+	struct hs_args cli_args = {.sec = sec_cli, .conn = cli, .hint = NULL, .out = NULL, .remote_peer = NULL};
+	struct hs_args srv_args = {.sec = sec_srv, .conn = srv, .hint = NULL, .out = NULL, .remote_peer = NULL};
+	pthread_t t_cli, t_srv;
+	pthread_create(&t_cli, NULL, outbound_thread, &cli_args);
+	pthread_create(&t_srv, NULL, inbound_thread, &srv_args);
+	pthread_join(t_cli, NULL);
+	pthread_join(t_srv, NULL);
+
+	TEST_OK("handshake return codes (ml-dsa-65)",
+		cli_args.rc == LIBP2P_SECURITY_OK && srv_args.rc == LIBP2P_SECURITY_OK, "cli=%d srv=%d", cli_args.rc,
+		srv_args.rc);
+
+	TEST_OK("each side learns the other's peer ID (ml-dsa-65)",
+		cli_args.remote_peer && srv_args.remote_peer && peer_id_equal(cli_args.remote_peer, pid_srv) &&
+			peer_id_equal(srv_args.remote_peer, pid_cli),
+		"cli=%p srv=%p", (void *)cli_args.remote_peer, (void *)srv_args.remote_peer);
+
+	const char ping[] = "ping";
+	libp2p_conn_write(cli, ping, sizeof(ping));
+	char buf[16] = {0};
+	ssize_t n = LIBP2P_CONN_ERR_AGAIN;
+	for (int i = 0; i < 100 && n == LIBP2P_CONN_ERR_AGAIN; i++)
+	{
+		n = libp2p_conn_read(srv, buf, sizeof(buf));
+		if (n == LIBP2P_CONN_ERR_AGAIN)
+			usleep(100);
+	}
+	TEST_OK("data after handshake (ml-dsa-65)", n == sizeof(ping) && memcmp(buf, ping, sizeof(ping)) == 0,
+		"read %zd bytes", n);
+
+	libp2p_listener_close(lst);
+	libp2p_transport_close(tcp);
+	libp2p_transport_free(tcp);
+	multiaddr_free(addr);
+
+	libp2p_security_free(sec_cli);
+	libp2p_security_free(sec_srv);
+	free_hs_args(&cli_args);
+	free_hs_args(&srv_args);
+	peer_id_free(pid_cli);
+	peer_id_free(pid_srv);
 }
 
 static void test_rsa_identity_handshake_success(void)
@@ -1975,6 +2106,7 @@ int main(void)
 	test_identity_handshake_success();
 	test_identity_hint_mismatch();
 	test_secp256k1_identity_handshake_success();
+	test_mldsa_identity_handshake_success();
 	test_ecdsa_identity_handshake_success();
 	test_rsa_identity_handshake_success();
 	test_early_data_extensions();
