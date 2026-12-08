@@ -2,6 +2,7 @@
 
 #include "libp2p/errors.h"
 #include "peer_id/peer_id.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "peer_id/peer_id_proto.h"
 
 #include "../../../external/secp256k1/include/secp256k1.h"
@@ -499,6 +500,76 @@ cleanup:
 	return rc;
 }
 
+/* An ML-DSA-65 identity: the private key is a seed-only PKCS#8 (key type
+ * PKCS8), the public key in the certificate is a SubjectPublicKeyInfo (PKIX). */
+static void run_mldsa_case(void)
+{
+	uint8_t seed[PEER_ID_MLDSA_SEED_LEN];
+	uint8_t pkcs8[PEER_ID_MLDSA_PKCS8_LEN];
+	uint8_t *spki = NULL, *pub_pb = NULL;
+	size_t spki_len = 0, pub_pb_len = 0;
+	peer_id_t *expected = NULL;
+	for (size_t i = 0; i < sizeof(seed); ++i)
+		seed[i] = (uint8_t)i;
+
+	int ok = peer_id_mldsa_pkcs8_from_seed(PEER_ID_MLDSA_65, seed, pkcs8) == PEER_ID_OK &&
+		 peer_id_mldsa_spki_from_pkcs8(pkcs8, sizeof(pkcs8), &spki, &spki_len) == PEER_ID_OK &&
+		 peer_id_build_public_key_protobuf(PEER_ID_KEY_PKIX, spki, spki_len, &pub_pb, &pub_pb_len) ==
+			 PEER_ID_OK &&
+		 peer_id_new_from_public_key_pb(pub_pb, pub_pb_len, &expected) == PEER_ID_OK;
+	print_result("ML-DSA-65: derive key and peer id", ok, "key setup failed");
+	if (!ok)
+	{
+		failures++;
+		goto cleanup;
+	}
+
+	libp2p_quic_tls_cert_options_t opts = libp2p_quic_tls_cert_options_default();
+	opts.identity_key_type = PEER_ID_KEY_PKCS8;
+	opts.identity_key = pkcs8;
+	opts.identity_key_len = sizeof(pkcs8);
+	opts.not_after_lifetime = 600;
+
+	libp2p_quic_tls_certificate_t cert;
+	ok = libp2p_quic_tls_generate_certificate(&opts, &cert) == LIBP2P_ERR_OK;
+	print_result("ML-DSA-65: certificate generation", ok, "libp2p_quic_tls_generate_certificate failed");
+	if (!ok)
+	{
+		failures++;
+		goto cleanup;
+	}
+
+	libp2p_quic_tls_identity_t ident;
+	ok = libp2p_quic_tls_identity_from_certificate(cert.cert_der, cert.cert_len, &ident) == LIBP2P_ERR_OK;
+	print_result("ML-DSA-65: identity parse", ok, "libp2p_quic_tls_identity_from_certificate failed");
+	if (ok)
+	{
+		int type_ok = ident.key_type == PEER_ID_KEY_PKIX;
+		print_result("ML-DSA-65: key type is PKIX", type_ok, "key type mismatch");
+		int peer_ok = peer_id_equal(expected, ident.peer) == 1;
+		print_result("ML-DSA-65: peer id match", peer_ok, "peer id mismatch");
+		/* 1,979 bytes of key and 3,309 of signature in the extension */
+		int size_ok = cert.cert_len > 5288 && cert.cert_len < 6000;
+		print_result("ML-DSA-65: certificate is between 5,288 and 6,000 bytes", size_ok, "unexpected size");
+		if (!type_ok || !peer_ok || !size_ok)
+			failures++;
+		libp2p_quic_tls_identity_clear(&ident);
+	}
+	else
+	{
+		failures++;
+	}
+	libp2p_quic_tls_certificate_clear(&cert);
+
+cleanup:
+	secure_zero(pkcs8, sizeof(pkcs8));
+	secure_zero(seed, sizeof(seed));
+	if (expected)
+		peer_id_free(expected);
+	free(pub_pb);
+	free(spki);
+}
+
 int main(void)
 {
 	const char *secp256k1_priv_hex = "0802122053DADF1D5A164D6B4ACDB15E24AA4C5B1D3461BDBD42ABEDB0A4404D56CED8FB";
@@ -507,6 +578,7 @@ int main(void)
 		 "3d3b34b871c3cacf6010f0e42d474fce27e",
 		 PEER_ID_KEY_ED25519);
 	run_case("secp256k1", secp256k1_priv_hex, PEER_ID_KEY_SECP256K1);
+	run_mldsa_case();
 	run_secp256k1_high_s_case(secp256k1_priv_hex);
 	run_case("ECDSA",
 		 "08031279307702010104203E5B1FE9712E6C314942A750BD67485DE3C1EFE85B1BFB520AE8F9AE3DFA4A4CA00A06082A8648C"

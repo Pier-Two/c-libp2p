@@ -6,6 +6,7 @@
 
 #include "libp2p/errors.h"
 #include "libp2p/log.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "peer_id/peer_id_proto.h"
 
 #include <openssl/asn1t.h>
@@ -256,6 +257,18 @@ static int verify_signed_key(uint64_t key_type, const uint8_t *key_data, size_t 
 		return LIBP2P_ERR_OK;
 	}
 
+	if (key_type == PEER_ID_KEY_PKIX)
+	{
+		/* an ML-DSA public key as a SubjectPublicKeyInfo; the length checks
+		 * are in peer_id_mldsa_verify */
+		if (!peer_id_mldsa_verify(key_data, key_len, msg, msg_len, sig, sig_len))
+		{
+			LP_LOGW("quic-tls", "verify_signed_key ML-DSA signature verification failed");
+			return LIBP2P_ERR_INTERNAL;
+		}
+		return LIBP2P_ERR_OK;
+	}
+
 	LP_LOGW("quic-tls", "verify_signed_key unsupported key type %" PRIu64, key_type);
 	return LIBP2P_ERR_UNSUPPORTED;
 }
@@ -423,6 +436,19 @@ static int build_public_key_protobuf(uint64_t key_type, const uint8_t *identity_
 									 out_pb, out_pb_len);
 		secure_zero(der_buf, (size_t)der_len);
 		free(der_buf);
+		return (perr == PEER_ID_OK) ? LIBP2P_ERR_OK : LIBP2P_ERR_INTERNAL;
+	}
+
+	if (key_type == PEER_ID_KEY_PKCS8)
+	{
+		/* an ML-DSA private key; its public key has the key type PKIX */
+		uint8_t *spki = NULL;
+		size_t spki_len = 0;
+		if (peer_id_mldsa_spki_from_pkcs8(identity_key, identity_key_len, &spki, &spki_len) != PEER_ID_OK)
+			return LIBP2P_ERR_INTERNAL;
+		peer_id_error_t perr =
+			peer_id_build_public_key_protobuf(PEER_ID_KEY_PKIX, spki, spki_len, out_pb, out_pb_len);
+		free(spki);
 		return (perr == PEER_ID_OK) ? LIBP2P_ERR_OK : LIBP2P_ERR_INTERNAL;
 	}
 
@@ -601,6 +627,16 @@ static int sign_identity_key(uint64_t key_type, const uint8_t *identity_key, siz
 		return LIBP2P_ERR_OK;
 	}
 
+	if (key_type == PEER_ID_KEY_PKCS8)
+	{
+		if (peer_id_mldsa_sign(identity_key, identity_key_len, msg, msg_len, out_sig, out_sig_len) != PEER_ID_OK)
+		{
+			LP_LOGE("quic-tls", "peer_id_mldsa_sign failed during sign_identity_key");
+			return LIBP2P_ERR_INTERNAL;
+		}
+		return LIBP2P_ERR_OK;
+	}
+
 	return LIBP2P_ERR_UNSUPPORTED;
 }
 
@@ -758,7 +794,10 @@ int libp2p_quic_tls_generate_certificate(const libp2p_quic_tls_cert_options_t *o
 	uint64_t parsed_type = 0;
 	if (parse_public_key_proto(public_key_pb, public_key_pb_len, &parsed_type, &raw_key, &raw_key_len) != 0)
 		goto cleanup;
-	if (parsed_type != opts->identity_key_type)
+	/* an ML-DSA identity is PKCS8 as a private key and PKIX as a public key */
+	uint64_t expected_public_type =
+		(opts->identity_key_type == PEER_ID_KEY_PKCS8) ? (uint64_t)PEER_ID_KEY_PKIX : opts->identity_key_type;
+	if (parsed_type != expected_public_type)
 		goto cleanup;
 	if (verify_signed_key(parsed_type, raw_key, raw_key_len, signature, signature_len, msg, msg_len) !=
 	    LIBP2P_ERR_OK)

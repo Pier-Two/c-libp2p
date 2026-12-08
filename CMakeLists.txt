@@ -1529,6 +1529,7 @@ target_link_libraries(protocol_quic
         wjcryptlib
         eddsa
         secp256k1
+        peer_id_mldsa
     PUBLIC
         peer_id
         peer_id_proto
@@ -1563,7 +1564,7 @@ add_test(NAME Testquic_listener_lifecycle COMMAND test_quic_listener_lifecycle)
 set_tests_properties(Testquic_listener_lifecycle PROPERTIES TIMEOUT 20)
 
 add_executable(test_quic_tls_certificate tests/protocol/quic/test_quic_tls_certificate.c)
-target_link_libraries(test_quic_tls_certificate PRIVATE protocol_quic)
+target_link_libraries(test_quic_tls_certificate PRIVATE protocol_quic peer_id_mldsa)
 set_target_properties(test_quic_tls_certificate PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 add_test(NAME Testquic_tls_certificate COMMAND test_quic_tls_certificate)
