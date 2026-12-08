@@ -5,6 +5,7 @@
 #include "../../src/protocol/gossipsub/proto/gen/gossipsub_rpc.pb.h"
 #include "libp2p/peerstore.h"
 #include "peer_id/peer_id.h"
+#include "peer_id/peer_id_mldsa.h"
 #include "multiformats/multiaddr/multiaddr.h"
 #include "multiformats/unsigned_varint/unsigned_varint.h"
 #include "../../../external/noise-c/src/crypto/ed25519/ed25519.h"

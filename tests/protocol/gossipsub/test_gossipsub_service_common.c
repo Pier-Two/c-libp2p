@@ -649,7 +649,9 @@ libp2p_err_t encode_signed_peer_record(const peer_id_t *peer, const multiaddr_t 
 {
 	if (!out_buf || !out_len || !secret_key)
 		return LIBP2P_ERR_NULL_PTR;
-	if (secret_key_len != sizeof(ed25519_secret_key))
+	/* A 32-byte key is an Ed25519 secret key, a 54-byte key an ML-DSA seed-only PKCS#8. */
+	int is_mldsa = (secret_key_len == PEER_ID_MLDSA_PKCS8_LEN);
+	if (!is_mldsa && secret_key_len != sizeof(ed25519_secret_key))
 		return LIBP2P_ERR_UNSUPPORTED;
 
 	*out_buf = NULL;
@@ -664,18 +666,36 @@ libp2p_err_t encode_signed_peer_record(const peer_id_t *peer, const multiaddr_t 
 	size_t unsigned_len = 0;
 	uint8_t *buffer = NULL;
 	uint8_t *encoded = NULL;
+	uint8_t *spki = NULL;
+	size_t spki_len = 0;
+	uint8_t *signature = NULL;
+	size_t signature_len = 0;
 
 	ed25519_secret_key sk;
-	memcpy(sk, secret_key, sizeof(sk));
 	ed25519_public_key pk;
-	ed25519_publickey(sk, pk);
+	if (!is_mldsa)
+	{
+		memcpy(sk, secret_key, sizeof(sk));
+		ed25519_publickey(sk, pk);
+	}
 
 	libp2p_err_t rc = encode_peer_record_proto(peer, addrs, addr_count, &record_buf, &record_len);
 	if (rc != LIBP2P_ERR_OK || !record_buf || record_len == 0)
 		goto cleanup;
 
-	peer_id_error_t pb_rc =
-		peer_id_build_public_key_protobuf(PEER_ID_KEY_ED25519, pk, sizeof(pk), &pubkey_pb, &pubkey_pb_len);
+	peer_id_error_t pb_rc;
+	if (is_mldsa)
+	{
+		pb_rc = peer_id_mldsa_spki_from_pkcs8(secret_key, secret_key_len, &spki, &spki_len);
+		if (pb_rc == PEER_ID_OK)
+			pb_rc = peer_id_build_public_key_protobuf(PEER_ID_KEY_PKIX, spki, spki_len, &pubkey_pb,
+								  &pubkey_pb_len);
+	}
+	else
+	{
+		pb_rc = peer_id_build_public_key_protobuf(PEER_ID_KEY_ED25519, pk, sizeof(pk), &pubkey_pb,
+							  &pubkey_pb_len);
+	}
 	if (pb_rc != PEER_ID_OK || !pubkey_pb || pubkey_pb_len == 0)
 		goto cleanup;
 
@@ -701,8 +721,20 @@ libp2p_err_t encode_signed_peer_record(const peer_id_t *peer, const multiaddr_t 
 		goto cleanup;
 	}
 
-	ed25519_signature signature;
-	ed25519_sign(unsigned_buf, unsigned_len, sk, pk, signature);
+	if (is_mldsa)
+	{
+		if (peer_id_mldsa_sign(secret_key, secret_key_len, unsigned_buf, unsigned_len, &signature,
+				       &signature_len) != PEER_ID_OK)
+			goto cleanup;
+	}
+	else
+	{
+		signature_len = sizeof(ed25519_signature);
+		signature = (uint8_t *)malloc(signature_len);
+		if (!signature)
+			goto cleanup;
+		ed25519_sign(unsigned_buf, unsigned_len, sk, pk, signature);
+	}
 	free(unsigned_buf);
 	unsigned_buf = NULL;
 
@@ -714,7 +746,7 @@ libp2p_err_t encode_signed_peer_record(const peer_id_t *peer, const multiaddr_t 
 	    noise_protobuf_write_bytes(&measure, 2, kPeerRecordPayloadType, sizeof(kPeerRecordPayloadType)) !=
 		    NOISE_ERROR_NONE ||
 	    noise_protobuf_write_bytes(&measure, 3, record_buf, record_len) != NOISE_ERROR_NONE ||
-	    noise_protobuf_write_bytes(&measure, 5, signature, sizeof(signature)) != NOISE_ERROR_NONE)
+	    noise_protobuf_write_bytes(&measure, 5, signature, signature_len) != NOISE_ERROR_NONE)
 	{
 		noise_protobuf_finish_measure(&measure, NULL);
 		goto cleanup;
@@ -736,7 +768,7 @@ libp2p_err_t encode_signed_peer_record(const peer_id_t *peer, const multiaddr_t 
 	    noise_protobuf_write_bytes(&out_pb, 2, kPeerRecordPayloadType, sizeof(kPeerRecordPayloadType)) !=
 		    NOISE_ERROR_NONE ||
 	    noise_protobuf_write_bytes(&out_pb, 3, record_buf, record_len) != NOISE_ERROR_NONE ||
-	    noise_protobuf_write_bytes(&out_pb, 5, signature, sizeof(signature)) != NOISE_ERROR_NONE)
+	    noise_protobuf_write_bytes(&out_pb, 5, signature, signature_len) != NOISE_ERROR_NONE)
 	{
 		noise_protobuf_finish_output_shift(&out_pb, NULL, NULL);
 		goto cleanup;
@@ -761,6 +793,10 @@ cleanup:
 		free(pubkey_pb);
 	if (unsigned_buf)
 		free(unsigned_buf);
+	if (spki)
+		free(spki);
+	if (signature)
+		free(signature);
 	return result;
 }
 
