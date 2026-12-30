@@ -1742,6 +1742,7 @@ if (TARGET test_protocol_noise)
             protocol_tcp
             protocol_mplex
             multiaddr
+            noiseprotobufs
             secp256k1
             unsigned_varint
             eddsa
