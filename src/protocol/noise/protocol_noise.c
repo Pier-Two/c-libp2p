@@ -124,6 +124,11 @@ static int build_handshake_payload(struct libp2p_noise_ctx *ctx, uint8_t **out, 
 		SHA256_HASH hash;
 		Sha256Calculate(to_sign, sizeof(to_sign), &hash);
 		secp256k1_context *sctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN);
+		if (!sctx)
+		{
+			free(pubkey_pb);
+			return -1;
+		}
 		secp256k1_ecdsa_signature sig;
 		if (!secp256k1_ecdsa_sign(sctx, &sig, hash.bytes, ctx->identity_key, NULL, NULL))
 		{
@@ -131,15 +136,16 @@ static int build_handshake_payload(struct libp2p_noise_ctx *ctx, uint8_t **out, 
 			free(pubkey_pb);
 			return -1;
 		}
-		signature = malloc(64);
-		if (!signature)
+		/* A DER-encoded secp256k1 signature needs at most 72 bytes, including sign padding. */
+		sig_len = 72;
+		signature = malloc(sig_len);
+		if (!signature || !secp256k1_ecdsa_signature_serialize_der(sctx, signature, &sig_len, &sig))
 		{
+			free(signature);
 			secp256k1_context_destroy(sctx);
 			free(pubkey_pb);
 			return -1;
 		}
-		secp256k1_ecdsa_signature_serialize_compact(sctx, signature, &sig);
-		sig_len = 64;
 		secp256k1_context_destroy(sctx);
 	}
 	else if (ctx->identity_type == PEER_ID_KEY_RSA)

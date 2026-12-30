@@ -10,7 +10,9 @@
 #include "transport/connection.h"
 #include "transport/listener.h"
 #include "transport/transport.h"
+#include "../../../external/secp256k1/include/secp256k1.h"
 #include <fcntl.h>
+#include <noise/protobufs.h>
 #include <noise/protocol.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -602,6 +604,102 @@ static void test_identity_hint_mismatch(void)
 	free_hs_args(&cli_args);
 	free_hs_args(&srv_args);
 	peer_id_free(expected_cli);
+}
+
+/* Capture XX message 2 before the libp2p receiver can accept a compact signature. */
+struct xx_capture
+{
+	uint8_t first[2 + 32];
+	size_t consumed;
+	uint8_t second[512];
+	size_t written;
+};
+
+static ssize_t capture_read(libp2p_conn_t *conn, void *buf, size_t len)
+{
+	struct xx_capture *capture = conn->ctx;
+	size_t left = sizeof(capture->first) - capture->consumed;
+	if (!left)
+		return LIBP2P_CONN_ERR_EOF;
+	if (len > left)
+		len = left;
+	memcpy(buf, capture->first + capture->consumed, len);
+	capture->consumed += len;
+	return (ssize_t)len;
+}
+
+static ssize_t capture_write(libp2p_conn_t *conn, const void *buf, size_t len)
+{
+	struct xx_capture *capture = conn->ctx;
+	if (len > sizeof(capture->second) - capture->written)
+		return LIBP2P_CONN_ERR_INTERNAL;
+	memcpy(capture->second + capture->written, buf, len);
+	capture->written += len;
+	return (ssize_t)len;
+}
+
+static libp2p_conn_err_t capture_deadline(libp2p_conn_t *conn, uint64_t ms)
+{
+	(void)conn;
+	(void)ms;
+	return LIBP2P_CONN_OK;
+}
+
+static void test_secp256k1_identity_signature_der(void)
+{
+	static const libp2p_conn_vtbl_t vt = {
+		.read = capture_read, .write = capture_write, .set_deadline = capture_deadline};
+	struct xx_capture capture = {0};
+	libp2p_conn_t raw = {.vt = &vt, .ctx = &capture};
+	libp2p_conn_t *out = NULL;
+	uint8_t static_key[32] = {1};
+	uint8_t identity[32] = {0};
+	identity[31] = 2;
+	libp2p_noise_config_t cfg = {.static_private_key = static_key,
+				     .static_private_key_len = sizeof(static_key),
+				     .identity_private_key = identity,
+				     .identity_private_key_len = sizeof(identity),
+				     .identity_key_type = PEER_ID_KEY_SECP256K1};
+	libp2p_security_t *sec = libp2p_noise_security_new(&cfg);
+	NoiseHandshakeState *hs = NULL;
+	NoiseBuffer msg, payload;
+	uint8_t data[512], signature[72];
+	size_t sig_len = 0;
+	NoiseProtobuf pb;
+	secp256k1_ecdsa_signature sig;
+	int ok = 0;
+
+	if (!sec || noise_init() != NOISE_ERROR_NONE ||
+	    noise_handshakestate_new_by_name(&hs, "Noise_XX_25519_ChaChaPoly_SHA256", NOISE_ROLE_INITIATOR) ||
+	    noise_dhstate_generate_keypair(noise_handshakestate_get_local_keypair_dh(hs)) ||
+	    noise_handshakestate_start(hs))
+		goto done;
+
+	/* The first frame carries only the initiator's ephemeral public key. */
+	noise_buffer_set_output(msg, capture.first + 2, sizeof(capture.first) - 2);
+	if (noise_handshakestate_write_message(hs, &msg, NULL) || msg.size != sizeof(capture.first) - 2)
+		goto done;
+	capture.first[1] = (uint8_t)msg.size;
+
+	/* The responder sees EOF when it asks for message 3. */
+	libp2p_security_secure_inbound(sec, &raw, 0, &out, NULL);
+	if (capture.written < 2 || capture.written - 2 != ((size_t)capture.second[0] << 8 | capture.second[1]))
+		goto done;
+	noise_buffer_set_input(msg, capture.second + 2, capture.written - 2);
+	noise_buffer_set_output(payload, data, sizeof(data));
+	if (noise_handshakestate_read_message(hs, &msg, &payload) ||
+	    noise_protobuf_prepare_input(&pb, payload.data, payload.size) ||
+	    noise_protobuf_read_skip(&pb) || /* identity_key */
+	    noise_protobuf_read_bytes(&pb, 2, signature, sizeof(signature), &sig_len) ||
+	    noise_protobuf_finish_input(&pb))
+		goto done;
+
+	ok = secp256k1_ecdsa_signature_parse_der(secp256k1_context_static, &sig, signature, sig_len);
+done:
+	TEST_OK("Noise secp256k1 identity_sig is DER", ok, "signature length=%zu", sig_len);
+	if (hs)
+		noise_handshakestate_free(hs);
+	libp2p_security_free(sec);
 }
 
 static void test_secp256k1_identity_handshake_success(void)
@@ -1975,6 +2073,7 @@ int main(void)
 	test_identity_handshake_success();
 	test_identity_hint_mismatch();
 	test_secp256k1_identity_handshake_success();
+	test_secp256k1_identity_signature_der();
 	test_ecdsa_identity_handshake_success();
 	test_rsa_identity_handshake_success();
 	test_early_data_extensions();
