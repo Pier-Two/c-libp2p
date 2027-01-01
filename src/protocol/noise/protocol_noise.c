@@ -291,41 +291,56 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 		return -1;
 	}
 
-	size_t offset = 0, len_sz = 0;
-	uint64_t hdr = 0, fld_len = 0;
+	const uint8_t *id_key = NULL, *sig = NULL, *ext = NULL;
+	size_t id_key_len = 0, sig_len = 0, ext_len = 0;
+	size_t offset = 0;
 
-	if (unsigned_varint_decode(payload + offset, payload_len - offset, &hdr, &len_sz) != UNSIGNED_VARINT_OK ||
-	    hdr != 0x0A || !varint_is_minimal(hdr, len_sz))
+	/* NoiseHandshakePayload fields can arrive in any order. The three
+	 * length-delimited tags each have a one-byte minimal encoding. */
+	while (offset < payload_len)
 	{
-		return -1;
-	}
-	offset += len_sz;
+		/* The sender appends opaque early data after the protobuf fields. */
+		if (id_key && sig && (ext || payload[offset] != 0x22))
+			break;
 
-	if (unsigned_varint_decode(payload + offset, payload_len - offset, &fld_len, &len_sz) != UNSIGNED_VARINT_OK ||
-	    fld_len > payload_len - offset - len_sz || !varint_is_minimal(fld_len, len_sz))
-	{
-		return -1;
-	}
-	offset += len_sz;
-	const uint8_t *id_key = payload + offset;
-	size_t id_key_len = (size_t)fld_len;
-	offset += id_key_len;
+		uint8_t tag = payload[offset++];
+		uint64_t length;
+		size_t len_sz;
+		if (unsigned_varint_decode(payload + offset, payload_len - offset, &length, &len_sz) !=
+			    UNSIGNED_VARINT_OK ||
+		    !varint_is_minimal(length, len_sz))
+			return -1;
+		offset += len_sz;
+		if (length > payload_len - offset)
+			return -1;
 
-	if (unsigned_varint_decode(payload + offset, payload_len - offset, &hdr, &len_sz) != UNSIGNED_VARINT_OK ||
-	    hdr != 0x12 || !varint_is_minimal(hdr, len_sz))
-	{
-		return -1;
+		switch (tag)
+		{
+		case 0x0A: /* identity_key */
+			if (id_key || !length)
+				return -1;
+			id_key = payload + offset;
+			id_key_len = (size_t)length;
+			break;
+		case 0x12: /* identity_sig */
+			if (sig || !length)
+				return -1;
+			sig = payload + offset;
+			sig_len = (size_t)length;
+			break;
+		case 0x22: /* extensions */
+			if (ext)
+				return -1;
+			ext = payload + offset;
+			ext_len = (size_t)length;
+			break;
+		default:
+			return -1;
+		}
+		offset += (size_t)length;
 	}
-	offset += len_sz;
-
-	if (unsigned_varint_decode(payload + offset, payload_len - offset, &fld_len, &len_sz) != UNSIGNED_VARINT_OK ||
-	    fld_len == 0 || fld_len > payload_len - offset - len_sz || !varint_is_minimal(fld_len, len_sz))
-	{
+	if (!id_key || !sig)
 		return -1;
-	}
-	offset += len_sz;
-	const uint8_t *sig = payload + offset;
-	offset += (size_t)fld_len;
 
 	uint64_t key_type = 0;
 	const uint8_t *key_data = NULL;
@@ -349,7 +364,7 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 
 	if (key_type == PEER_ID_KEY_ED25519)
 	{
-		if (fld_len != 64 || !eddsa_verify(sig, key_data, to_sign, sizeof(to_sign)))
+		if (sig_len != 64 || !eddsa_verify(sig, key_data, to_sign, sizeof(to_sign)))
 		{
 			return -1;
 		}
@@ -374,8 +389,8 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 		}
 
 		// Try DER format first (more common in libp2p)
-		int sig_parse_ok = secp256k1_ecdsa_signature_parse_der(sctx, &s, sig, fld_len);
-		if (!sig_parse_ok && fld_len == 64)
+		int sig_parse_ok = secp256k1_ecdsa_signature_parse_der(sctx, &s, sig, sig_len);
+		if (!sig_parse_ok && sig_len == 64)
 		{
 			// Fallback to compact format if DER fails and length is 64
 			sig_parse_ok = secp256k1_ecdsa_signature_parse_compact(sctx, &s, sig);
@@ -406,7 +421,7 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 			return -1;
 		int sha_idx = find_hash("sha256");
 		int stat = 0;
-		int rc = rsa_verify_hash_ex(sig, (unsigned long)fld_len, hash.bytes, sizeof(hash.bytes),
+		int rc = rsa_verify_hash_ex(sig, (unsigned long)sig_len, hash.bytes, sizeof(hash.bytes),
 					    LTC_PKCS_1_V1_5, sha_idx, 0, &stat, &rsa);
 		rsa_free(&rsa);
 		if (rc != CRYPT_OK || stat == 0)
@@ -420,7 +435,7 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 		if (ecc_import_openssl(key_data, (unsigned long)key_data_len, &ecdsa) != CRYPT_OK)
 			return -1;
 		int stat = 0;
-		int rc = ecc_verify_hash(sig, (unsigned long)fld_len, hash.bytes, sizeof(hash.bytes), &stat, &ecdsa);
+		int rc = ecc_verify_hash(sig, (unsigned long)sig_len, hash.bytes, sizeof(hash.bytes), &stat, &ecdsa);
 		ecc_free(&ecdsa);
 		if (rc != CRYPT_OK || stat == 0)
 			return -1;
@@ -430,25 +445,13 @@ static int verify_handshake_payload(NoiseHandshakeState *hs, const uint8_t *payl
 		return -1;
 	}
 
-	if (offset < payload_len &&
-	    unsigned_varint_decode(payload + offset, payload_len - offset, &hdr, &len_sz) == UNSIGNED_VARINT_OK &&
-	    hdr == 0x22 && varint_is_minimal(hdr, len_sz))
+	if (out_ext && out_ext_len && ext_len)
 	{
-		offset += len_sz;
-		if (unsigned_varint_decode(payload + offset, payload_len - offset, &fld_len, &len_sz) !=
-			    UNSIGNED_VARINT_OK ||
-		    fld_len > payload_len - offset - len_sz || !varint_is_minimal(fld_len, len_sz))
+		*out_ext = malloc(ext_len);
+		if (!*out_ext)
 			return -1;
-		offset += len_sz;
-		if (out_ext && out_ext_len)
-		{
-			*out_ext_len = (size_t)fld_len;
-			*out_ext = malloc(*out_ext_len);
-			if (!*out_ext)
-				return -1;
-			memcpy(*out_ext, payload + offset, *out_ext_len);
-		}
-		offset += (size_t)fld_len;
+		memcpy(*out_ext, ext, ext_len);
+		*out_ext_len = ext_len;
 	}
 
 	if (out_ed && out_ed_len && offset < payload_len)

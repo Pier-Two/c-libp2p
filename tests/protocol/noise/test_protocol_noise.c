@@ -1,3 +1,4 @@
+#include <eddsa.h>
 #include "libp2p/crypto/ltc_compat.h"
 #include "peer_id/peer_id.h"
 #include "peer_id/peer_id_proto.h"
@@ -65,8 +66,6 @@ static int failures = 0;
 		}                                                                                                      \
 	}                                                                                                              \
 	while (0)
-
-void ed25519_genpub(uint8_t pub[32], const uint8_t sec[32]);
 
 static int accept_with_timeout(libp2p_listener_t *lst, libp2p_conn_t **out, int attempts, int sleep_us)
 {
@@ -901,6 +900,126 @@ static void test_ecdsa_identity_handshake_success(void)
 	peer_id_free(expected_srv);
 	free(id_cli);
 	free(id_srv);
+}
+
+/* An in-memory XX initiator controls the order of the fields in message 3. */
+struct ordered_client
+{
+	NoiseHandshakeState *hs;
+	NoiseBuffer payload;
+	uint8_t frame[512];
+	size_t size, offset;
+};
+
+static ssize_t ordered_read(libp2p_conn_t *conn, void *buf, size_t len)
+{
+	struct ordered_client *client = conn->ctx;
+	if (client->offset == client->size)
+	{
+		NoiseBuffer msg;
+		noise_buffer_set_output(msg, client->frame + 2, sizeof(client->frame) - 2);
+		/* The first write is just the ephemeral key. The next includes the signed payload. */
+		if (noise_handshakestate_write_message(client->hs, &msg, client->size ? &client->payload : NULL))
+			return LIBP2P_CONN_ERR_INTERNAL;
+		client->frame[0] = (uint8_t)(msg.size >> 8);
+		client->frame[1] = (uint8_t)msg.size;
+		client->size = msg.size + 2;
+		client->offset = 0;
+	}
+	if (len > client->size - client->offset)
+		len = client->size - client->offset;
+	memcpy(buf, client->frame + client->offset, len);
+	client->offset += len;
+	return (ssize_t)len;
+}
+
+static ssize_t ordered_write(libp2p_conn_t *conn, const void *buf, size_t len)
+{
+	struct ordered_client *client = conn->ctx;
+	NoiseBuffer msg;
+	if (len < 2 || len > sizeof(client->frame))
+		return LIBP2P_CONN_ERR_INTERNAL;
+	memcpy(client->frame, buf, len);
+	noise_buffer_set_input(msg, client->frame + 2, len - 2);
+	if (noise_handshakestate_read_message(client->hs, &msg, NULL))
+		return LIBP2P_CONN_ERR_INTERNAL;
+	return (ssize_t)len;
+}
+
+static libp2p_conn_err_t ordered_deadline(libp2p_conn_t *conn, uint64_t ms)
+{
+	(void)conn;
+	(void)ms;
+	return LIBP2P_CONN_OK;
+}
+
+static void test_payload_field_order(void)
+{
+	static const libp2p_conn_vtbl_t vt = {
+		.read = ordered_read, .write = ordered_write, .set_deadline = ordered_deadline};
+	static const char *orders[] = {"12", "21", "124", "142", "214", "241", "412", "421"};
+	uint8_t static_key[32] = {1}, identity[32] = {2}, server[32] = {3};
+	libp2p_noise_config_t cfg = {.identity_private_key = server,
+				     .identity_private_key_len = sizeof(server),
+				     .identity_key_type = PEER_ID_KEY_ED25519};
+	libp2p_security_t *sec = libp2p_noise_security_new(&cfg);
+	peer_id_t *expected = NULL;
+
+	/* Keep the key and signature identical across all eight serializations. */
+	uint8_t key[6 + 32] = {0x0A, 36, 0x08, PEER_ID_KEY_ED25519, 0x12, 32};
+	uint8_t sig[2 + 64] = {0x12, 64};
+	uint8_t ext[] = {0x22, 3, 0x0A, 1, 0xAA};
+	uint8_t signed_key[sizeof("noise-libp2p-static-key:") - 1 + 32] = "noise-libp2p-static-key:";
+	ed25519_genpub(key + 6, identity);
+	x25519_base(signed_key + sizeof(signed_key) - 32, static_key);
+	eddsa_sign(sig + 2, identity, key + 6, signed_key, sizeof(signed_key));
+
+	if (!sec || noise_init() || peer_id_from_ed25519_priv(identity, &expected))
+	{
+		TEST_OK("Noise field order setup", 0, "could not initialize test identities");
+		libp2p_security_free(sec);
+		return;
+	}
+	for (size_t i = 0; i < sizeof(orders) / sizeof(orders[0]); ++i)
+	{
+		struct ordered_client client = {0};
+		libp2p_conn_t raw = {.vt = &vt, .ctx = &client};
+		libp2p_conn_t *out = NULL;
+		peer_id_t *remote = NULL;
+		uint8_t payload[sizeof(key) + sizeof(sig) + sizeof(ext)];
+		size_t size = 0;
+		for (const char *p = orders[i]; *p; ++p)
+		{
+			const uint8_t *field = *p == '1' ? key : *p == '2' ? sig : ext;
+			size_t n = 2 + field[1];
+			memcpy(payload + size, field, n);
+			size += n;
+		}
+		noise_buffer_set_input(client.payload, payload, size);
+		int ok = !noise_handshakestate_new_by_name(&client.hs, "Noise_XX_25519_ChaChaPoly_SHA256",
+							   NOISE_ROLE_INITIATOR) &&
+			 !noise_dhstate_set_keypair_private(noise_handshakestate_get_local_keypair_dh(client.hs),
+							    static_key, sizeof(static_key)) &&
+			 !noise_handshakestate_start(client.hs) &&
+			 libp2p_security_secure_inbound(sec, &raw, 0, &out, &remote) == LIBP2P_SECURITY_OK && out &&
+			 remote && peer_id_equal(remote, expected) == 1;
+		if (ok)
+		{
+			size_t len = 0;
+			const uint8_t *received = noise_conn_get_extensions(out, &len);
+			if (strchr(orders[i], '4'))
+				ok = received && len == sizeof(ext) - 2 && memcmp(received, ext + 2, len) == 0;
+			else
+				ok = len == 0;
+		}
+		TEST_OK("Noise payload field order", ok, "order=%s", orders[i]);
+		libp2p_conn_free(out);
+		peer_id_free(remote);
+		if (client.hs)
+			noise_handshakestate_free(client.hs);
+	}
+	peer_id_free(expected);
+	libp2p_security_free(sec);
 }
 
 static void test_early_data_extensions(void)
@@ -1978,6 +2097,7 @@ int main(void)
 	test_ecdsa_identity_handshake_success();
 	test_rsa_identity_handshake_success();
 	test_early_data_extensions();
+	test_payload_field_order();
 	test_missing_static_key();
 	test_corrupt_payload();
 	test_initiator_payload_msg1();
